@@ -811,9 +811,15 @@ pub struct LiveHooks {
     /// Rodada corrente do executor (1, 2, …) — quem acompanha o progresso
     /// (progress.rs) lê daqui.
     pub round: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// Uso de LLM do orquestrador (usage.rs): cada `result` do stdout vira uma
+    /// entrada, reportada com o desfecho na fonte `api`.
+    pub usage: crate::usage::UsageLog,
 }
 
-async fn stream_lines<R>(reader: R, issue: u64, stream: &'static str, tap: Option<LineTap>)
+async fn stream_lines<R>(
+    reader: R, issue: u64, stream: &'static str, tap: Option<LineTap>,
+    usage: Option<crate::usage::UsageLog>,
+)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -822,6 +828,9 @@ where
     while let Ok(Some(line)) = lines.next_line().await {
         if let Some(t) = &tap {
             let _ = t.try_send(LiveLine { origin: None, line: line.clone() });
+        }
+        if let Some(u) = &usage {
+            u.observe(&line);
         }
         if stream == "out" {
             if let Some(msg) = render_out_line(&line) {
@@ -1064,9 +1073,12 @@ async fn executor_round(
     // Os handles saem do child via take(), então kill_tree nos braços
     // abaixo continua imediato — fencing não espera os readers.
     let out_task = child.stdout.take()
-        .map(|s| tokio::spawn(stream_lines(s, issue, "out", live.map(|h| h.tap))));
+        .map(|s| {
+            let (tap, usage) = live.map(|h| (h.tap, h.usage)).unzip();
+            tokio::spawn(stream_lines(s, issue, "out", tap, usage))
+        });
     let err_task = child.stderr.take()
-        .map(|s| tokio::spawn(stream_lines(s, issue, "err", None)));
+        .map(|s| tokio::spawn(stream_lines(s, issue, "err", None, None)));
 
     let cap = TokioDuration::from_secs(timeout_secs);
     let end = tokio::select! {
