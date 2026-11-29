@@ -187,9 +187,9 @@ fn progress_watch(
 
 /// Reporta o desfecho à API quando o item veio dela. Best-effort: o trabalho
 /// já está pushado; um erro aqui vira aviso, não derruba o loop.
-async fn report(api: Option<(&ApiClient, &WorkItem)>, outcome: Outcome) {
-    if let Some((client, work)) = api {
-        if let Err(e) = client.report(work, &outcome).await {
+async fn report(api: Option<(&ApiClient, &WorkItem, &[serde_json::Value])>, outcome: Outcome) {
+    if let Some((client, work, usage)) = api {
+        if let Err(e) = client.report(work, &outcome, usage).await {
             warn!(target: "api", "#{}: não deu para reportar o desfecho: {e:#}", work.work_item);
         }
     }
@@ -263,7 +263,10 @@ async fn process_issue(
         tap: tokio::sync::mpsc::channel(1).0,
         stream_dir: stream_dir.clone(),
         round: Default::default(),
+        usage: Default::default(),
     }));
+    // O coletor do orquestrador sobrevive ao `hooks` (movido para o executor).
+    let usage_log = hooks.as_ref().map(|h| h.usage.clone());
 
     let outcome = async {
         let workspace = ensure_workspace(cfg, issue).await?;
@@ -276,6 +279,19 @@ async fn process_issue(
         Ok::<_, anyhow::Error>((workspace, gated?))
     }.await;
     if let Some(l) = live { l.finish().await; }
+    // Uso de LLM da execução (usage.rs): o orquestrador + o agente interno de
+    // cada Story — lido ANTES de o diretório dos streams sumir. Vai com o
+    // desfecho, qualquer que seja: execução que falhou também custou.
+    let usage: Vec<serde_json::Value> = match &usage_log {
+        Some(log) => {
+            let mut all = log.entries();
+            all.extend(spec_wave_agent::usage::story_entries(&stream_dir));
+            all.truncate(spec_wave_agent::usage::MAX_ENTRIES);
+            all
+        }
+        None => Vec::new(),
+    };
+    let api = api.map(|(client, work)| (client, work, usage.as_slice()));
     // Mesmo sem transmissão (o Gateway não abriu), o diretório pode ter sido criado.
     if api.is_some() { let _ = std::fs::remove_dir_all(&stream_dir); }
     hb.abort();
@@ -418,7 +434,8 @@ async fn desistir_da_issue(
     if api.is_some() {
         // Pela API, desistir é o card ir para Blocked com o motivo — é lá que
         // uma pessoa decide (a tela tem "Devolver para Backlog"). Não há label.
-        report(api, Outcome::Blocked(format!(
+        // Sem uso aqui: o da última tentativa já foi com o desfecho dela.
+        report(api.map(|(c, w)| (c, w, &[][..])), Outcome::Blocked(format!(
             "O agente `{me}` desistiu após {tentativas} falhas seguidas — \
              as tentativas estão nos comentários da issue."))).await;
         warn!(target: "agent", "issue #{issue}: {tentativas} falhas seguidas — bloqueada no spec-wave");
@@ -976,7 +993,11 @@ async fn run_once_inner(config: Option<&str>, events: &Events) -> Result<()> {
         })
     };
     let stories = spec_wave_agent::live::StoryTail::spawn(stream_dir.clone(), tap_tx.clone());
-    let hooks = LiveHooks { tap: tap_tx.clone(), stream_dir: stream_dir.clone(), round: Default::default() };
+    // `usage` fica sem leitor aqui: na frota quem conta o uso é o fleet-runner.
+    let hooks = LiveHooks {
+        tap: tap_tx.clone(), stream_dir: stream_dir.clone(),
+        round: Default::default(), usage: Default::default(),
+    };
     drop(tap_tx);
 
     // Progresso por Task → evento `progress` (o fleet-runner repassa no

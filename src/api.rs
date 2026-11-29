@@ -72,6 +72,9 @@ struct OutcomeBody<'a> {
     blocked_reason: Option<&'a str>,
     #[serde(skip_serializing_if = "<[u64]>::is_empty")]
     waiting_on: &'a [u64],
+    /// Uso de LLM da execução (usage.rs). Servidor antigo ignora o campo.
+    #[serde(skip_serializing_if = "<[serde_json::Value]>::is_empty")]
+    usage: &'a [serde_json::Value],
 }
 
 #[derive(Serialize)]
@@ -98,9 +101,11 @@ pub fn queue_item_of(w: &WorkItem) -> Option<QueueItem> {
     Some(QueueItem { kind, number })
 }
 
-fn outcome_body<'a>(run_id: &'a str, outcome: &'a Outcome) -> OutcomeBody<'a> {
+fn outcome_body<'a>(
+    run_id: &'a str, outcome: &'a Outcome, usage: &'a [serde_json::Value],
+) -> OutcomeBody<'a> {
     let base = |outcome, reason, pr_urls| OutcomeBody {
-        run_id, outcome, reason, pr_urls, blocked_reason: None, waiting_on: &[],
+        run_id, outcome, reason, pr_urls, blocked_reason: None, waiting_on: &[], usage,
     };
     match outcome {
         Outcome::Succeeded(prs) => base("succeeded", None, prs),
@@ -187,10 +192,10 @@ impl ApiClient {
 
     /// Desfecho. Um 409 (o despacho mudou enquanto o agente trabalhava) não é
     /// erro do agente: vira aviso e o trabalho já pushado fica no branch.
-    pub async fn report(&self, w: &WorkItem, outcome: &Outcome) -> Result<()> {
+    pub async fn report(&self, w: &WorkItem, outcome: &Outcome, usage: &[serde_json::Value]) -> Result<()> {
         let res = self.http.post(self.dispatch_url(w, "outcome"))
             .bearer_auth(&self.token)
-            .json(&outcome_body(&w.run_id, outcome))
+            .json(&outcome_body(&w.run_id, outcome, usage))
             .send().await?;
         let status = res.status();
         if status == reqwest::StatusCode::CONFLICT {
@@ -245,19 +250,25 @@ mod tests {
 
     #[test]
     fn corpo_do_desfecho() {
-        let ok = serde_json::to_value(outcome_body("R1", &Outcome::Succeeded(vec![]))).unwrap();
+        let ok = serde_json::to_value(outcome_body("R1", &Outcome::Succeeded(vec![]), &[])).unwrap();
         assert_eq!(ok, serde_json::json!({ "runId": "R1", "outcome": "succeeded" }));
         let prs = vec!["https://github.com/acme/hub/pull/9".to_string()];
-        let ok = serde_json::to_value(outcome_body("R1", &Outcome::Succeeded(prs))).unwrap();
+        let ok = serde_json::to_value(outcome_body("R1", &Outcome::Succeeded(prs), &[])).unwrap();
         assert_eq!(ok, serde_json::json!({ "runId": "R1", "outcome": "succeeded",
                                            "prUrls": ["https://github.com/acme/hub/pull/9"] }));
-        let bl = serde_json::to_value(outcome_body("R1", &Outcome::Blocked("3 falhas".into()))).unwrap();
+        let bl = serde_json::to_value(outcome_body("R1", &Outcome::Blocked("3 falhas".into()), &[])).unwrap();
         assert_eq!(bl, serde_json::json!({ "runId": "R1", "outcome": "blocked", "reason": "3 falhas" }));
         let w = serde_json::to_value(outcome_body("R1", &Outcome::Waiting {
-            reason: "aguarda #12".into(), waiting_on: vec![12, 15] })).unwrap();
+            reason: "aguarda #12".into(), waiting_on: vec![12, 15] }, &[])).unwrap();
         assert_eq!(w, serde_json::json!({
             "runId": "R1", "outcome": "blocked", "reason": "aguarda #12",
             "blockedReason": "waiting_dependency", "waitingOn": [12, 15] }));
+        // Uso de LLM: vai em qualquer desfecho — execução que falhou também custou.
+        let usage = vec![serde_json::json!({ "id": "main-s1", "action": "dev", "model": "m", "cost_usd": 1.5 })];
+        let f = serde_json::to_value(outcome_body("R1", &Outcome::Failed("testes vermelhos".into()), &usage)).unwrap();
+        assert_eq!(f, serde_json::json!({
+            "runId": "R1", "outcome": "failed", "reason": "testes vermelhos",
+            "usage": [{ "id": "main-s1", "action": "dev", "model": "m", "cost_usd": 1.5 }] }));
     }
 
     #[test]

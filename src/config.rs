@@ -258,8 +258,14 @@ fn d_qa_executor() -> String {
     // valores, e um prompt depois dele seria lido como mais uma ferramenta
     // ("was read as a value of --allowedTools, not as a prompt") — o executor
     // saía com erro sem gravar o resultado e todo QA da frota morria assim.
+    //
+    // stream-json, como o executor de Feature: a CLI repassa o stdout do
+    // executor, então cada evento chega aqui — a sessão de QA aparece ao vivo
+    // e o `result` traz custo, tokens e duração (o uso de LLM do QA, que em
+    // texto puro não existia para ninguém ler).
     "claude -p \"Execute o QA descrito em {contextFile}: siga as instruções do arquivo e \
      grave o resultado exatamente onde e como ele pede.\" \
+     --output-format stream-json --verbose \
      --permission-mode acceptEdits --allowedTools \"Bash,Edit,Write,Read,Glob,Grep\""
         .into()
 }
@@ -1049,6 +1055,11 @@ mod tests {
         assert!(argv[2].starts_with("Execute o QA descrito em {contextFile}"), "{argv:?}");
         let at = argv.iter().position(|a| a == "--allowedTools").unwrap();
         assert_eq!(at + 2, argv.len(), "nada depois da lista de ferramentas: {argv:?}");
+        // stream-json: é o `result` dele que traz o custo do QA (usage.rs).
+        let fmt = argv.iter().position(|a| a == "--output-format").unwrap();
+        assert_eq!(argv[fmt + 1], "stream-json");
+        assert!(argv.contains(&"--verbose".to_string()), "stream-json em -p exige --verbose");
+        assert!(fmt < at);
     }
 
     #[test]

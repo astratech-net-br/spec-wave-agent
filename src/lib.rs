@@ -10,3 +10,4 @@ pub mod progress;
 pub mod queue;
 pub mod runner;
 pub mod shell;
+pub mod usage;
